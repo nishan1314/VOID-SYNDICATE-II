@@ -59,3 +59,23 @@ th = [threading.Thread(target=run, args=(k,)) for k in range(8)]
 [t.start() for t in th]; [t.join() for t in th]
 expect("isolation", (200, {"ok": all(v == [700, 400, 100, 100] for v in res.values())}), 200, ok=True)
 print("FAILURES:", S.fails)
+
+# official clarification: strictest decision wins; reasons only from rules with that decision
+S.fails = 0
+R1 = {"id": "R-A", "priority": 1, "enabled": True, "text": "If the amount is 10 or more, hold it as an account takeover and keep checking the rest."}
+R2 = {"id": "R-B", "priority": 2, "enabled": True, "text": "If the amount is 10 or more, decline it as mule activity and keep checking the rest."}
+R3 = {"id": "R-C", "priority": 3, "enabled": True, "text": "If the amount is 10 or more, decline it as card testing and keep checking the rest."}
+R4 = {"id": "R-D", "priority": 4, "enabled": True, "text": "If the amount is 10 or more, approve it with no fraud reason and keep checking the rest."}
+sid, _ = night([R4, R3, R2, R1], cap=5)
+expect("strictest wins, reasons of winners only", post(tr(sid, 2, 1, 100)), 200, decision="DECLINE",
+       matched_rules=["R-A", "R-B", "R-C", "R-D"], reason_codes=["MULE_ACTIVITY", "CARD_TESTING"])
+sid, _ = night([R4, R1], cap=5)
+expect("hold beats approve", post(tr(sid, 2, 1, 100)), 200, decision="HOLD", reason_codes=["ACCOUNT_TAKEOVER"])
+# duplicate with different received_at is still a duplicate
+e = tr(sid, 3, 2, 100)
+first = post(e)
+e2 = dict(e, received_at=ts(9))
+expect("dup differing only in received_at", post(e2), first[0], **first[1])
+e3 = dict(e, amount=101)
+expect("real mismatch", post(e3), 409, error="PAYLOAD_MISMATCH")
+print("FAILURES (clarification):", S.fails)

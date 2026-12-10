@@ -30,6 +30,11 @@ The desk's conventions (Rule Language §1.7) make the language closed: numbers a
 
 Compiled rules are cached by their text. The tests in `tests/test_compiler*.py` hold 60 phrasings written to the §1.7 conventions, including the Night 0 rules, which compile exactly to the JSON in the Rule Language document.
 
+## Decision semantics (per official clarification)
+- If several rules match, the strictest decision wins: DECLINE > HOLD > APPROVE.
+- `reason_codes` holds the reasons of the matched rules whose decision is the winning one, in evaluation order. If there are none, it is `["NONE"]`.
+- A duplicate is the same `session_id`, `seq` and payload. `received_at` may differ and is ignored in the comparison.
+
 ## Setup and running
 ```bash
 pip install -r requirements.txt
