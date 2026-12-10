@@ -73,10 +73,20 @@ def _clean(c, depth=0):
     return {"fact": f, "op": op, "value": c.get("value")}
 
 
-def compile_with_llm(text):
+import time as _time
+DEADLINE = [0.0]  # request-path budget, set per ruleset by the compiler
+
+
+def compile_with_llm(text, timeout=None):
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         return None
+    if timeout is None:
+        timeout = DEADLINE[0] - _time.time()
+        if timeout < 0.5:
+            log.warning("no time budget left for gemini fallback")
+            return None
+        timeout = min(timeout, 4.0)
     allowed = ", ".join(sorted(FEATURES) + sorted(BUILTINS) + sorted(EVENT_FIELDS))
     prompt = PROMPT % (allowed, _desc(), text)
     body = json.dumps({"contents": [{"parts": [{"text": prompt}]}],
@@ -85,7 +95,7 @@ def compile_with_llm(text):
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json",
                                                           "x-goog-api-key": key})
     try:
-        with urllib.request.urlopen(req, timeout=6) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.loads(r.read())
         out = data["candidates"][0]["content"]["parts"][0]["text"]
         out = re.sub(r"^```(?:json)?|```$", "", out.strip()).strip()
@@ -100,3 +110,65 @@ def compile_with_llm(text):
     except Exception as e:  # network, quota, bad JSON
         log.warning("gemini fallback failed: %s", e)
         return None
+
+
+# ---------------------------------------------------------------------------
+# Background cross-check: Gemini compiles each new rule text off the request
+# path; disagreements with the deterministic parser are logged and kept for
+# GET /debug/crosscheck. It never changes an answer.
+# ---------------------------------------------------------------------------
+import threading
+import queue
+
+CROSSCHECK = {"checked": 0, "agree": 0, "disagree": [], "failed": 0}
+_seen = set()
+_q = queue.Queue()
+
+
+def _norm(c):
+    if "all" in c:
+        return {"all": sorted((_norm(k) for k in c["all"]), key=json.dumps)}
+    if "any" in c:
+        return {"any": sorted((_norm(k) for k in c["any"]), key=json.dumps)}
+    if "not" in c:
+        return {"not": _norm(c["not"])}
+    f = c["fact"]
+    return {"fact": "undefined" if f.startswith("undefined.") else f, "op": c["op"], "value": c.get("value")}
+
+
+def _worker():
+    while True:
+        rid, text, parsed = _q.get()
+        try:
+            got = compile_with_llm(text, timeout=30)
+            CROSSCHECK["checked"] += 1
+            if got is None:
+                CROSSCHECK["failed"] += 1
+                continue
+            a = {"when": _norm(parsed["when"]), "then": parsed["then"], "stop": parsed["stop"]}
+            b = {"when": _norm(got["when"]), "then": got["then"], "stop": got["stop"]}
+            if a == b:
+                CROSSCHECK["agree"] += 1
+            else:
+                rec = {"rule": rid, "text": text, "parser": a, "gemini": b}
+                CROSSCHECK["disagree"].append(rec)
+                del CROSSCHECK["disagree"][:-200]
+                log.warning("CROSSCHECK DISAGREE %s", json.dumps(rec, ensure_ascii=False))
+        except Exception as e:
+            CROSSCHECK["failed"] += 1
+            log.warning("crosscheck error: %s", e)
+
+
+_started = False
+
+
+def crosscheck(rule_id, text, parsed):
+    """Queue a background comparison. No-op without a key; never blocks."""
+    global _started
+    if not os.environ.get("GEMINI_API_KEY") or text in _seen:
+        return
+    _seen.add(text)
+    if not _started:
+        _started = True
+        threading.Thread(target=_worker, daemon=True).start()
+    _q.put((rule_id, text, parsed))

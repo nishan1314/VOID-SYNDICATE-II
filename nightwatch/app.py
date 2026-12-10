@@ -28,6 +28,12 @@ async def root():
     return {"service": "Night Watch", "status": "ok", "endpoints": ["GET /health", "POST /decide"]}
 
 
+@app.get("/debug/crosscheck")
+async def debug_crosscheck():
+    from .llm import CROSSCHECK
+    return {"enabled": bool(__import__("os").environ.get("GEMINI_API_KEY")), **CROSSCHECK}
+
+
 @app.post("/decide")
 async def decide(request: Request):
     try:

@@ -46,8 +46,13 @@ python tests/replay.py path/to/Night_Watch_Night_0.json
 ```
 Optional: set `GEMINI_API_KEY` (and `GEMINI_MODEL`, default `gemini-2.5-flash`) to turn on the LLM fallback.
 
+## Extra verification
+- `tests/simulate.py`: a random-night simulator. It generates thousands of nights with shuffled waves, duplicates, late duplicates, dropped events, mid-night rule changes, verdicts, INTERNAL transfers and freezes. It then checks the invariants: no negative available balance, every `balance_after` and the final balances reconcile with the stored decisions, open holds add up, duplicates repeat the first answer, dropped seqs are never processed, and replay is deterministic.
+- `tests/test_fuzz.py`: mutated and garbage requests. It checks that only 200/400/409/422 come back and never a 500.
+- **Gemini cross-check** (`nightwatch/llm.py`): when `GEMINI_API_KEY` is set, every new rule text is also compiled by Gemini in a background thread, off the request path and never changing an answer. Disagreements with the parser are logged and shown at `GET /debug/crosscheck`.
+
 ## Deployment
-It runs on Render as a free web service (`render.yaml`, or the `Dockerfile` for any container host) with **one** worker, because state is in memory. An external uptime monitor pings `/health` every 5 minutes so the free instance never sleeps.
+It runs on Render as a free web service (`render.yaml`), or on any container host with the `Dockerfile`. That includes Hugging Face Spaces with the Docker SDK and `app_port: 7860`, because the Dockerfile defaults to port 7860 and respects `$PORT`. It always runs with **one** worker, because state is in memory. An external uptime monitor pings `/health` every 5 minutes so the free instance never sleeps.
 
 ## AI tools used and credits
 - Built with **Claude Code** (Anthropic, Claude Opus 5.5) as the AI coding assistant. The team reviewed the code and can explain all of it.

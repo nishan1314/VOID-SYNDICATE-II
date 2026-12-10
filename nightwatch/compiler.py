@@ -1052,10 +1052,18 @@ def compile_rule(rule):
             if body is None:
                 raise CompileError(str(e))
         _CACHE[text] = body
+        try:
+            from . import llm
+            llm.crosscheck(rule.get("id"), text, body)
+        except Exception:
+            pass
     return {"id": rule["id"], "priority": rule["priority"], "enabled": rule["enabled"], **body}
 
 
 def compile_ruleset(raw):
+    import time
+    from . import llm
+    llm.DEADLINE[0] = time.time() + 5.0  # total synchronous LLM budget for this ruleset
     out = []
     for r in raw.get("rules", []):
         if not r.get("enabled", True):
