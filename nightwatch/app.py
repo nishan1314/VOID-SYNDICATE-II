@@ -31,7 +31,8 @@ async def root():
 @app.get("/debug/crosscheck")
 async def debug_crosscheck():
     from .llm import CROSSCHECK
-    return {"enabled": bool(__import__("os").environ.get("GEMINI_API_KEY")), **CROSSCHECK}
+    from .llm import _keys
+    return {"enabled": bool(_keys()), "keys": len(_keys()), **CROSSCHECK}
 
 
 @app.post("/decide")

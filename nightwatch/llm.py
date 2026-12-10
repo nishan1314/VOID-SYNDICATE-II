@@ -77,9 +77,19 @@ import time as _time
 DEADLINE = [0.0]  # request-path budget, set per ruleset by the compiler
 
 
+def _keys():
+    """GEMINI_API_KEY may hold several comma-separated keys; GEMINI_API_KEY_2.. are also read."""
+    ks = [k.strip() for k in os.environ.get("GEMINI_API_KEY", "").split(",") if k.strip()]
+    for i in range(2, 6):
+        k = os.environ.get(f"GEMINI_API_KEY_{i}", "").strip()
+        if k:
+            ks.append(k)
+    return ks
+
+
 def compile_with_llm(text, timeout=None):
-    key = os.environ.get("GEMINI_API_KEY")
-    if not key:
+    keys = _keys()
+    if not keys:
         return None
     if timeout is None:
         timeout = DEADLINE[0] - _time.time()
@@ -93,7 +103,8 @@ def compile_with_llm(text, timeout=None):
                        "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}).encode()
     t_end = _time.time() + timeout
     j = None
-    for model in MODELS:
+    attempts = [(m, k) for m in MODELS for k in keys]  # rotate keys on 429/503, then models
+    for model, key in attempts:
         left = t_end - _time.time()
         if left < 0.3:
             break
@@ -109,7 +120,7 @@ def compile_with_llm(text, timeout=None):
             j = json.loads(out)
             break
         except Exception as e:  # 404 retired model, 503 overload, bad JSON: try the next model
-            log.warning("gemini %s failed: %s", model, e)
+            log.warning("gemini %s (key #%d) failed: %s", model, keys.index(key) + 1, e)
     if j is None:
         return None
     try:
@@ -178,7 +189,7 @@ _started = False
 def crosscheck(rule_id, text, parsed):
     """Queue a background comparison. No-op without a key; never blocks."""
     global _started
-    if not os.environ.get("GEMINI_API_KEY") or text in _seen:
+    if not _keys() or text in _seen:
         return
     _seen.add(text)
     if not _started:
