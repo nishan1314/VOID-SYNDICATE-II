@@ -1,0 +1,102 @@
+"""Optional Gemini fallback for rule texts the deterministic parser cannot read.
+
+Only used when GEMINI_API_KEY is set. The answer is validated against the
+keyword table; any fact the table does not define becomes "undefined.*",
+which always reads as missing.
+"""
+import json
+import logging
+import os
+import re
+import urllib.request
+
+from .features import FEATURES, BUILTINS
+
+log = logging.getLogger("nightwatch.llm")
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
+DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
+REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM", "CARD_TESTING",
+           "DORMANT_REACTIVATION", "NONE"}
+EVENT_FIELDS = {
+    "event.type", "event.amount", "event.account_id", "event.customer.id", "event.customer.segment",
+    "event.customer.age_band", "event.customer.account_age_days", "event.customer.last_active_days",
+    "event.customer.avg_monthly_out", "event.customer.home_geo", "event.geo", "event.device_id",
+    "event.rail", "event.memo", "event.counterparty.account_id", "event.counterparty.bank",
+    "event.counterparty.name", "event.counterparty.first_seen", "event.agent_id", "event.card_id",
+    "event.merchant.id", "event.merchant.category", "event.merchant.country", "event.entry_mode",
+    "event.biller_category", "event.source", "event.source_country", "event.success",
+    "event.old_device_id", "event.new_device_id", "event.method", "event.beneficiary.account_id",
+    "event.beneficiary.bank", "event.beneficiary.name", "event.ref_seq", "event.verdict",
+}
+
+PROMPT = """You compile one bank fraud rule, spoken in English, into exact JSON.
+Return ONLY JSON: {"when": condition, "then": {"decision": "APPROVE|HOLD|DECLINE", "reason": "ACCOUNT_TAKEOVER|MULE_ACTIVITY|SOCIAL_ENGINEERING_SCAM|CARD_TESTING|DORMANT_REACTIVATION|NONE", "freeze": bool}, "stop": bool}
+condition = {"fact": keyword, "op": op, "value": v} | {"all": [..]} | {"any": [..]} | {"not": condition}
+ops: eq neq gt gte lt lte in not_in contains_any is_missing.
+Wording: "X or more"/"at least X" = gte; "X or less"/"no more than X" = lte; "more than X" = gt; "less than X" = lt;
+"is not equal to"/"is something other than" = neq; "is one of" = in; "is none of" = not_in;
+"contains any of these, ignoring case" = contains_any; "is missing or null" = is_missing; "it is not the case that" = not.
+"and freeze the account" = freeze true; "don't check any further rules" = stop true; "keep checking the rest" = stop false.
+Quoted values are strings exactly as quoted. "the number 1" is the integer 1; "the string \\"7000\\"" is a string.
+If the text names something not in this keyword list (or a feature with a window the list does not have), use the fact "undefined.thing".
+Never add conditions. Allowed facts: %s
+Feature meanings: %s
+Example: "If the customer's SIM was swapped 60 minutes ago or less, and it's a transfer to a payee they have never paid before ... then decline it as an account takeover, freeze the account, and don't check any further rules." -> facts f.mins_since_sim_swap lte 60, counterparty.is_new eq true.
+Rule text: %s"""
+
+
+def _desc():
+    out = []
+    for n, s in FEATURES.items():
+        out.append(f"{n}: {s['agg']} of {sorted(s['types'])} same {s['key']}"
+                   + (f" field {s['field']}" if s['field'] else "")
+                   + (f" filter {s['flt'].__name__}" if s['flt'] else "")
+                   + (f" window {s['window']}m" if s['window'] else "")
+                   + (" incl current" if s['inc'] else " excl current"))
+    return "; ".join(out)
+
+
+def _clean(c, depth=0):
+    if depth > 8 or not isinstance(c, dict):
+        raise ValueError("bad cond")
+    for k in ("all", "any"):
+        if k in c:
+            return {k: [_clean(x, depth + 1) for x in c[k]]}
+    if "not" in c:
+        return {"not": _clean(c["not"], depth + 1)}
+    f, op = c.get("fact"), c.get("op")
+    if op not in OPS or not isinstance(f, str):
+        raise ValueError("bad leaf")
+    if f not in FEATURES and f not in BUILTINS and f not in EVENT_FIELDS:
+        f = "undefined." + re.sub(r"\W+", "_", f)
+    return {"fact": f, "op": op, "value": c.get("value")}
+
+
+def compile_with_llm(text):
+    key = os.environ.get("GEMINI_API_KEY")
+    if not key:
+        return None
+    allowed = ", ".join(sorted(FEATURES) + sorted(BUILTINS) + sorted(EVENT_FIELDS))
+    prompt = PROMPT % (allowed, _desc(), text)
+    body = json.dumps({"contents": [{"parts": [{"text": prompt}]}],
+                       "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}).encode()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json",
+                                                          "x-goog-api-key": key})
+    try:
+        with urllib.request.urlopen(req, timeout=6) as r:
+            data = json.loads(r.read())
+        out = data["candidates"][0]["content"]["parts"][0]["text"]
+        out = re.sub(r"^```(?:json)?|```$", "", out.strip()).strip()
+        j = json.loads(out)
+        then = j["then"]
+        if then["decision"] not in DECISIONS or then["reason"] not in REASONS:
+            return None
+        return {"when": _clean(j["when"]),
+                "then": {"decision": then["decision"], "reason": then["reason"],
+                         "freeze": bool(then.get("freeze")) and then["decision"] == "DECLINE"},
+                "stop": bool(j.get("stop"))}
+    except Exception as e:  # network, quota, bad JSON
+        log.warning("gemini fallback failed: %s", e)
+        return None
