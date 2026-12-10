@@ -584,7 +584,7 @@ def _measure(exp):
         return "sum"
     if re.search(r"\b(?:latest|most recent|last|previous|prior|preceding|earlier)\b.*\b(?:memo|method|new device|note)\b|\b(?:memo|method|note)\b.*\b(?:latest|most recent|last|previous|prior|preceding|earlier)\b", exp):
         return "latest"
-    if re.search(r"\bnumber of\b|\btimes\b|\bhow many\b|\bcount\b|\bmade\b|\bsent\b|\bhad\b|\bhas had\b|\bthere (?:were|was|have been|has been)\b|\bfailed\b|\boccurred\b|\bhappened\b", exp):
+    if re.search(r"\bnumber of\b|\btimes\b|\bhow many\b|\bcount\b|\bmade\b|\bused\b|\bsent\b|\bhad\b|\bhas had\b|\bthere (?:were|was|have been|has been)\b|\bfailed\b|\boccurred\b|\bhappened\b", exp):
         return "count"
     return None
 
@@ -900,6 +900,8 @@ def identify_fact(s, exp, kinds, window, ctx):
         return "txn.hour", None
     if re.search(r"\bhome\b|\busual (?:city|district|place|location)", e) and not re.search(r"Q\d+§", s):
         return "txn.geo_is_home", None
+    if re.search(r"first[- _]seen|date (?:on which )?(?:this |the )?customer first paid|date .* first paid", e) and not re.search(r"\bdays\b", e):
+        return "event.counterparty.first_seen", None
     if re.search(r"never (?:been )?paid|paid (?:them |this payee |that payee )?before|new payee|payee is new|payee (?:was|is) new|is new to|first[- ]time payee|known payee|unknown payee|payee .* never", e):
         return "counterparty.is_new", None
 
@@ -951,6 +953,8 @@ def identify_fact(s, exp, kinds, window, ctx):
         return "event.account_id", None
     if re.search(r"\bamount\b|\btaka\b|\bsize of (?:the|this)", e):
         return "event.amount", None
+    if re.search(r"\bevent type\b|\btype of (?:the )?event\b|\bkind of event\b", e):
+        return "event.type", None
     if re.search(r"\b(?:event )?type\b|\bkind of event\b|\bit(?:'s| is) (?:an? )?K?", e) and kinds:
         return "event.type", None
     return None, "no cue"
@@ -992,7 +996,16 @@ def compile_text(text):
     if not cond_s:
         when = {"all": []}
     else:
-        when = parse_cond(cond_s, ctx)
+        try:
+            when = parse_cond(cond_s, ctx)
+        except CompileError as e:
+            from . import llm
+            got = llm.compile_with_llm(text)
+            if got is not None:
+                return got
+            # outcome is known; an unreadable condition reads a missing fact
+            log.warning("condition unreadable (%s): %r", e, text)
+            when = {"fact": "undefined.unparsed_condition", "op": "eq", "value": True}
     when = _simplify(when)
     return {"when": when, "then": {"decision": dec, "reason": reason, "freeze": freeze}, "stop": stop}
 
@@ -1021,12 +1034,12 @@ def compile_rule(rule):
         body = None
         try:
             body = compile_text(text)
-        except CompileError as e:
+        except Exception as e:
             log.warning("parser failed on rule %s: %s", rule.get("id"), e)
             from . import llm
             body = llm.compile_with_llm(text)
             if body is None:
-                raise
+                raise CompileError(str(e))
         _CACHE[text] = body
     return {"id": rule["id"], "priority": rule["priority"], "enabled": rule["enabled"], **body}
 

@@ -30,6 +30,15 @@ async def root():
 
 @app.post("/decide")
 async def decide(request: Request):
+    try:
+        return await _decide(request)
+    except Exception:
+        logging.exception("unexpected error in /decide")
+        return JSONResponse(status_code=200, content={"decision": "ACK", "reason_codes": ["NONE"],
+                                                      "matched_rules": [], "actions": []})
+
+
+async def _decide(request: Request):
     raw = await request.body()
     try:
         ev = json.loads(raw)

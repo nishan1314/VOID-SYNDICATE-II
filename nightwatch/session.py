@@ -76,6 +76,10 @@ class Session:
         if seq == self.next_seq:
             res = self._process(ev, canon)
             self._drain()
+            # progress made: restart the gap clock for whatever is still missing
+            if self.timer:
+                self.timer.cancel()
+                self.timer = None
             self._arm_timer()
             return res
         fut = asyncio.get_running_loop().create_future()
@@ -117,8 +121,7 @@ class Session:
             self._drain()
             return
         lowest = min(self.buffer)
-        for s in range(self.next_seq, lowest):
-            self.given_up.add(s)
+        # seqs below next_seq with no stored response are given up (STALE_SEQ)
         log.info("session %s gave up seqs %s..%s", self.sid, self.next_seq, lowest - 1)
         self.next_seq = lowest
         self._drain()
