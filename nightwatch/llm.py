@@ -13,7 +13,7 @@ import urllib.request
 from .features import FEATURES, BUILTINS
 
 log = logging.getLogger("nightwatch.llm")
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+MODELS = [m for m in [os.environ.get("GEMINI_MODEL"), "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-flash-lite-latest"] if m]
 OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
 DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
 REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM", "CARD_TESTING",
@@ -91,15 +91,28 @@ def compile_with_llm(text, timeout=None):
     prompt = PROMPT % (allowed, _desc(), text)
     body = json.dumps({"contents": [{"parts": [{"text": prompt}]}],
                        "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}).encode()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json",
-                                                          "x-goog-api-key": key})
+    t_end = _time.time() + timeout
+    j = None
+    for model in MODELS:
+        left = t_end - _time.time()
+        if left < 0.3:
+            break
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json",
+                                                              "x-goog-api-key": key})
+        try:
+            with urllib.request.urlopen(req, timeout=left) as r:
+                data = json.loads(r.read())
+            parts = data["candidates"][0]["content"]["parts"]
+            out = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+            out = re.sub(r"^```(?:json)?|```$", "", out.strip()).strip()
+            j = json.loads(out)
+            break
+        except Exception as e:  # 404 retired model, 503 overload, bad JSON: try the next model
+            log.warning("gemini %s failed: %s", model, e)
+    if j is None:
+        return None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.loads(r.read())
-        out = data["candidates"][0]["content"]["parts"][0]["text"]
-        out = re.sub(r"^```(?:json)?|```$", "", out.strip()).strip()
-        j = json.loads(out)
         then = j["then"]
         if then["decision"] not in DECISIONS or then["reason"] not in REASONS:
             return None

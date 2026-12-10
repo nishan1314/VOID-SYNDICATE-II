@@ -44,7 +44,7 @@ python tests/test_compiler.py && python tests/test_compiler2.py
 python tests/test_service.py
 python tests/replay.py path/to/Night_Watch_Night_0.json
 ```
-Optional: set `GEMINI_API_KEY` (and `GEMINI_MODEL`, default `gemini-2.5-flash`) to turn on the LLM fallback.
+Optional: set `GEMINI_API_KEY` (optional `GEMINI_MODEL`; defaults to trying gemini-3.5-flash, then gemini-3.5-flash-lite, then gemini-flash-lite-latest) to turn on the LLM fallback.
 
 ## Extra verification
 - `tests/simulate.py`: a random-night simulator. It generates thousands of nights with shuffled waves, duplicates, late duplicates, dropped events, mid-night rule changes, verdicts, INTERNAL transfers and freezes. It then checks the invariants: no negative available balance, every `balance_after` and the final balances reconcile with the stored decisions, open holds add up, duplicates repeat the first answer, dropped seqs are never processed, and replay is deterministic.

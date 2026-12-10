@@ -754,8 +754,6 @@ def parse_leaf(s, ctx):
     # ---------- fact ----------
     fact, why = identify_fact(s, exp, kinds, window, ctx)
     if fact is None:
-        if os.environ.get("GEMINI_API_KEY"):
-            raise CompileError(f"cannot identify fact in: {s!r} ({why})")
         # something the keyword table does not define: reads as missing
         log.warning("undefined fact in leaf %r (%s)", s, why)
         fact = "undefined." + re.sub(r"\W+", "_", s)[:60]
