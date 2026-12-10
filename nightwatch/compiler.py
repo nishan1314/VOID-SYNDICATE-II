@@ -111,7 +111,7 @@ def protect_value_lists(text, ctx):
     def rl(m):
         raw = m.group(2)
         items = re.findall(r"the number -?\d+|the string Q\d+§|Q\d+§|-?\d+\+?|true|false|null", raw)
-        return m.group(1) + ctx.put(ctx.l, "L", items)
+        return m.group(1).replace(":", " ").replace(",", " ") + ctx.put(ctx.l, "L", items)
     text = pat.sub(rl, text)
     # plain-word enum lists, e.g. "is one of rtgs or npsb", "is one of elderly or student"
     enum_word = r"(?:npsb|beftn|rtgs|internal|online|pos|students?|salaried|business|elderly|expat famil(?:y|ies)|general|fraud|legit|18-25|26-35|36-45|46-59|60\+)"
@@ -121,7 +121,7 @@ def protect_value_lists(text, ctx):
 
     def rl2(m):
         items = re.findall(enum_word, m.group(2))
-        return m.group(1) + ctx.put(ctx.l, "L", items)
+        return m.group(1).replace(":", " ").replace(",", " ") + ctx.put(ctx.l, "L", items)
     text = pat2.sub(rl2, text)
     return text
 
@@ -254,7 +254,7 @@ def condition_text(rest):
 # --------------------------------------------------------------------------
 # structure
 # --------------------------------------------------------------------------
-TOKEN_RE = re.compile(r"[A-Z]\d+§|ORMORE|ORLESS|ORNULL|-?\d+\+?|[a-z][a-z0-9_'’\-]*|[,;:]")
+TOKEN_RE = re.compile(r"[A-Z]\d+§|ORMORE|ORLESS|ORNULL|INCCUR|EXCCUR|-?\d+\+?|[a-z][a-z0-9_'’\-]*|[,;:]")
 LIST_OPEN_RE = re.compile(
     r"((?:[a-z'’]+\s+){0,6}?)(?:things|conditions|following|these)((?:\s+[a-z'’]+){0,4}?)\s*:")
 
@@ -327,14 +327,28 @@ def parse_cond(s, ctx, depth=0):
         if re.search(r"\b(any|at least one|either)\b", s) and not re.search(r"\ball of\b", s):
             return {"any": []}
         return {"all": []}
-    m = re.match(r"^(?:it\s+is|it's|it’s|it\s+was)\s+not\s+the\s+case\s+that\s+(.*)$", s)
-    if m:
-        return {"not": parse_cond(m.group(1), ctx, depth + 1)}
     toks = _tokens(s)
     parts, conj = split_top(toks)
     if len(parts) > 1:
-        kids = [parse_cond(_join(p), ctx, depth + 1) for p in parts]
+        err = None
+        try:
+            kids = [parse_cond(_join(p), ctx, depth + 1) for p in parts]
+        except CompileError as e:
+            kids, err = None, e
+        if kids is None or any(_has_frag(k) for k in kids):
+            # the separator may belong inside one description ("logged in or made transfers")
+            try:
+                leaf = parse_leaf(s, ctx)
+                if not _has_undefined(leaf):
+                    return leaf
+            except CompileError:
+                pass
+            if kids is None:
+                raise err
         return {"any": kids} if conj == "or" else {"all": kids}
+    m = re.match(r"^(?:it\s+is|it's|it’s|it\s+was)\s+not\s+the\s+case\s+that\s+(.*)$", s)
+    if m:
+        return {"not": parse_cond(m.group(1), ctx, depth + 1)}
     if not parts:
         raise CompileError("empty condition")
     toks = parts[0]
@@ -360,6 +374,26 @@ def parse_cond(s, ctx, depth=0):
         if a is not None:
             return {"any": [parse_cond(_join(a), ctx, depth + 1), parse_cond(_join(b), ctx, depth + 1)]}
     return parse_leaf(s, ctx)
+
+
+def _has_undefined(c):
+    if "all" in c:
+        return any(_has_undefined(k) for k in c["all"])
+    if "any" in c:
+        return any(_has_undefined(k) for k in c["any"])
+    if "not" in c:
+        return _has_undefined(c["not"])
+    return c["fact"].startswith("undefined.")
+
+
+def _has_frag(c):
+    if "all" in c:
+        return any(_has_frag(k) for k in c["all"])
+    if "any" in c:
+        return any(_has_frag(k) for k in c["any"])
+    if "not" in c:
+        return _has_frag(c["not"])
+    return bool(c.get("_frag"))
 
 
 def _split_pair(toks, word):
@@ -509,6 +543,10 @@ def _window(exp):
 
 
 def _inc(exp):
+    if "EXCCUR" in exp:
+        return False
+    if "INCCUR" in exp:
+        return True
     if re.search(r"\b(?:not|without|excluding)\s+(?:counting|including)\s+(?:this|the current)|"
                  r"\bexcluding\s+(?:this|the current)|this one (?:is )?not (?:counted|included)|"
                  r"does not count|doesn't count|not counted", exp):
@@ -716,7 +754,19 @@ def parse_leaf(s, ctx):
     # ---------- fact ----------
     fact, why = identify_fact(s, exp, kinds, window, ctx)
     if fact is None:
-        raise CompileError(f"cannot identify fact in: {s!r} ({why})")
+        if os.environ.get("GEMINI_API_KEY"):
+            raise CompileError(f"cannot identify fact in: {s!r} ({why})")
+        # something the keyword table does not define: reads as missing
+        log.warning("undefined fact in leaf %r (%s)", s, why)
+        fact = "undefined." + re.sub(r"\W+", "_", s)[:60]
+    if fact.startswith("undefined."):
+        if op is None:
+            comps = _find_comparison(s)
+            if comps:
+                op, value = comps[0][1], int(comps[0][2])
+            else:
+                return {"fact": fact, "op": "eq", "value": True, "_frag": True}
+        return {"fact": fact, "op": op, "value": value if not isinstance(value, tuple) else value[1]}
 
     # age band special-case
     if fact == "event.customer.age_band" and op is None:
@@ -850,13 +900,13 @@ def identify_fact(s, exp, kinds, window, ctx):
         return "txn.hour", None
     if re.search(r"\bhome\b|\busual (?:city|district|place|location)", e) and not re.search(r"Q\d+§", s):
         return "txn.geo_is_home", None
-    if re.search(r"never (?:been )?paid|paid (?:them |this payee |that payee )?before|new payee|first[- ]time payee|known payee|unknown payee|payee .* never", e):
+    if re.search(r"never (?:been )?paid|paid (?:them |this payee |that payee )?before|new payee|payee is new|payee (?:was|is) new|is new to|first[- ]time payee|known payee|unknown payee|payee .* never", e):
         return "counterparty.is_new", None
 
     # 3. event fields
     if re.search(r"\baverage monthly|monthly average|\bavg monthly", e):
         return "event.customer.avg_monthly_out", None
-    if re.search(r"\baccount (?:was )?opened|\baccount age|\baccount is \S+ days old|\bdays since (?:the )?(?:account|it) was opened|\bopened\b", e):
+    if re.search(r"\baccount (?:was )?opened|\b(?:been )?open for|\baccount has been open|\baccount age|\baccount is \S+ days old|\bdays since (?:the )?(?:account|it) was opened|\bopened\b", e):
         return "event.customer.account_age_days", None
     if re.search(r"\blast active|\binactive|\bdormant|\blast activity|\bsince .* last (?:active|activity|used)|\blast used", e):
         return "event.customer.last_active_days", None
@@ -923,6 +973,12 @@ def preprocess(text):
     t = re.sub(r"\bis is missing\b", "is missing", t)
     t = re.sub(r"(?:,\s*)?(?:with\s+)?both ends (?:of the window )?(?:included|counted|inclusive)", " ", t)
     t = re.sub(r"\bon top of (?:both of )?(?:those|that|these|this|them)(?: two)?\b", " also ", t)
+    cur = r"(?:this one|the current one|this event|the current event|this payment|the current payment|this transfer|this cash-?out|this card payment|this bill payment|this transaction)"
+    t = re.sub(rf",?\s*\b(?:not counting|not including|excluding|without counting|leaving out)\s+{cur}\s*,?", " EXCCUR ", t)
+    t = re.sub(rf",?\s*\b{cur}\s+(?:not counted|not included|excluded)\s*,?", " EXCCUR ", t)
+    t = re.sub(rf",?\s*\b(?:including|counting|plus|as well as|together with|along with)\s+{cur}(?:\s+(?:itself|too|as well))?\s*,?", " INCCUR ", t)
+    t = re.sub(rf",?\s*\b{cur}\s+(?:included|counted|too|as well|also counts|counts too)\s*,?", " INCCUR ", t)
+    t = re.sub(r",?\s*\bup to and including\s+" + cur + r"\s*,?", " INCCUR ", t)
     t = protect_value_lists(t, ctx)
     t = protect_kinds(t, ctx)
     t = re.sub(r"\s+", " ", t).strip()
@@ -954,7 +1010,7 @@ def _simplify(c):
         return {"any": kids}
     if "not" in c:
         return {"not": _simplify(c["not"])}
-    return c
+    return {"fact": c["fact"], "op": c["op"], "value": c.get("value")}
 
 
 def compile_rule(rule):
