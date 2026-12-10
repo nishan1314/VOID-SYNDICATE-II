@@ -1010,14 +1010,25 @@ def compile_text(text):
     return {"when": when, "then": {"decision": dec, "reason": reason, "freeze": freeze}, "stop": stop}
 
 
+def _drop_noise(kids):
+    """A leaf with no value and no comparison that names nothing is filler, not a condition."""
+    real = [k for k in kids if not k.get("_frag")]
+    if real and len(real) < len(kids):
+        log.info("dropping filler fragments: %s", [k["fact"] for k in kids if k.get("_frag")])
+        return real
+    return kids
+
+
 def _simplify(c):
     if "all" in c:
-        kids = [_simplify(k) for k in c["all"]]
+        kids = _drop_noise([_simplify(k) if "fact" not in k else k for k in c["all"]])
+        kids = [_simplify(k) for k in kids]
         if len(kids) == 1:
             return kids[0]
         return {"all": kids}
     if "any" in c:
-        kids = [_simplify(k) for k in c["any"]]
+        kids = _drop_noise([_simplify(k) if "fact" not in k else k for k in c["any"]])
+        kids = [_simplify(k) for k in kids]
         if len(kids) == 1:
             return kids[0]
         return {"any": kids}
